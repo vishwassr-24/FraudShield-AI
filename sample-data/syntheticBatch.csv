@@ -1,0 +1,4 @@
+transactionId,customerId,amount,currency,timestamp,deviceId,deviceStatus,location,locationStatus,recentTransactionCount,failedAttempts,customerReferenceAmount
+TXN-CSV-2001,CUST-SYN-11,150,USD,2026-12-18T08:00:00.000Z,DEV-SYN-110,Known,Seattle US,Normal,1,0,500
+TXN-CSV-2002,CUST-SYN-12,2200,USD,2026-12-18T08:15:00.000Z,DEV-SYN-220,New,Toronto CA,Normal,2,1,500
+TXN-CSV-2003,CUST-SYN-13,4500,USD,2026-12-18T08:30:00.000Z,DEV-SYN-999,New,Berlin DE,Unusual,7,4,500

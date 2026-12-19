@@ -1,0 +1,507 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: FraudShield AI - Serverless Architecture (Cognito, API Gateway, Lambda, DynamoDB, SNS, S3+CloudFront OAC, Bedrock)
+
+Parameters:
+  BedrockEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Enable Amazon Bedrock natural-language explanations (Level 2 AI)
+  BedrockModelId:
+    Type: String
+    Default: 'amazon.nova-micro-v1:0'
+    Description: Amazon Bedrock foundation model ID for explanation generation
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Timeout: 15
+    MemorySize: 256
+    Environment:
+      Variables:
+        TRANSACTIONS_TABLE: !Ref TransactionsTable
+        DEVICES_TABLE: !Ref DevicesTable
+        ALERTS_TABLE: !Ref AlertsTable
+        INVESTIGATIONS_TABLE: !Ref InvestigationsTable
+        CONFIG_TABLE: !Ref ConfigTable
+        SNS_TOPIC_ARN: !Ref HighRiskAlertsTopic
+        BEDROCK_ENABLED: !Ref BedrockEnabled
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Private S3 + CloudFront (OAC) Frontend Hosting
+  # ---------------------------------------------------------------------------
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  FrontendOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub fraudshield-oac-${AWS::StackName}
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  FrontendDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        Origins:
+          - Id: S3Origin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !Ref FrontendOAC
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          ForwardedValues:
+            QueryString: false
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontOACReadOnly
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub ${FrontendBucket.Arn}/*
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${FrontendDistribution}
+
+  # ---------------------------------------------------------------------------
+  # Amazon Cognito (Authentication + Role Groups)
+  # ---------------------------------------------------------------------------
+  FraudShieldUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub fraudshield-users-${AWS::StackName}
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+
+  FraudShieldUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: fraudshield-web-client
+      UserPoolId: !Ref FraudShieldUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+  AdministratorGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Administrator
+      UserPoolId: !Ref FraudShieldUserPool
+      Description: Full administrative access including rule configuration
+
+  FraudAnalystGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: FraudAnalyst
+      UserPoolId: !Ref FraudShieldUserPool
+      Description: View transactions, review alerts, manage investigations, export reports
+
+  # ---------------------------------------------------------------------------
+  # HTTP API Gateway with Cognito JWT Authorizer
+  # ---------------------------------------------------------------------------
+  FraudShieldHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins:
+          - '*'
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - PATCH
+          - OPTIONS
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        Authorizers:
+          CognitoAuthorizer:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${FraudShieldUserPool}
+              audience:
+                - !Ref FraudShieldUserPoolClient
+
+  # ---------------------------------------------------------------------------
+  # DynamoDB Tables
+  # ---------------------------------------------------------------------------
+  TransactionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: FraudShieldTransactions
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: transactionId
+          AttributeType: S
+        - AttributeName: customerId
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+        - AttributeName: riskLevel
+          AttributeType: S
+      KeySchema:
+        - AttributeName: transactionId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: CustomerCreatedAtIndex
+          KeySchema:
+            - AttributeName: customerId
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: RiskLevelCreatedAtIndex
+          KeySchema:
+            - AttributeName: riskLevel
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  DevicesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: FraudShieldDevices
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: deviceId
+          AttributeType: S
+        - AttributeName: customerId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: deviceId
+          KeyType: HASH
+        - AttributeName: customerId
+          KeyType: RANGE
+
+  AlertsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: FraudShieldAlerts
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: alertId
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: alertId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: StatusCreatedAtIndex
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  InvestigationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: FraudShieldInvestigations
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: investigationId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: investigationId
+          KeyType: HASH
+
+  ConfigTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: FraudShieldConfig
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: configKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: configKey
+          KeyType: HASH
+
+  # ---------------------------------------------------------------------------
+  # SNS Topic for High-Risk Notifications
+  # ---------------------------------------------------------------------------
+  HighRiskAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub fraudshield-high-risk-alerts-${AWS::StackName}
+
+  # ---------------------------------------------------------------------------
+  # Lambda Functions (Least-Privilege IAM Policies)
+  # ---------------------------------------------------------------------------
+  AnalyzeTransactionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/
+      Handler: functions/analyzeTransaction/index.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TransactionsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DevicesTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AlertsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref ConfigTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt HighRiskAlertsTopic.TopicName
+      Events:
+        AnalyzePost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FraudShieldHttpApi
+            Path: /transactions/analyze
+            Method: POST
+
+  BatchAnalyzeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/
+      Handler: functions/batchAnalyze/index.handler
+      Timeout: 30
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TransactionsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DevicesTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AlertsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref ConfigTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt HighRiskAlertsTopic.TopicName
+      Events:
+        BatchPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FraudShieldHttpApi
+            Path: /transactions/batch
+            Method: POST
+
+  GetTransactionsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/
+      Handler: functions/getTransactions/index.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref TransactionsTable
+      Events:
+        ListTransactions:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FraudShieldHttpApi
+            Path: /transactions
+            Method: GET
+        GetTransactionById:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FraudShieldHttpApi
+            Path: /transactions/{id}
+            Method: GET
+
+  GetRiskSummaryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/
+      Handler: functions/getRiskSummary/index.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref TransactionsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref AlertsTable
+      Events:
+        DashboardGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FraudShieldHttpApi
+            Path: /dashboard
+            Method: GET
+
+  GetFraudAlertsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/
+      Handler: functions/getFraudAlerts/index.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref AlertsTable
+      Events:
+        AlertsGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FraudShieldHttpApi
+            Path: /alerts
+            Method: GET
+
+  UpdateReviewStatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/
+      Handler: functions/updateReviewStatus/index.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AlertsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TransactionsTable
+      Events:
+        AlertStatusPatch:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FraudShieldHttpApi
+            Path: /alerts/{id}/status
+            Method: PATCH
+
+  GetDevicesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/
+      Handler: functions/getDevices/index.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref DevicesTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref TransactionsTable
+      Events:
+        DevicesGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FraudShieldHttpApi
+            Path: /devices
+            Method: GET
+
+  InvestigationsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/
+      Handler: functions/investigations/index.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref InvestigationsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref TransactionsTable
+      Events:
+        InvestigationsGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FraudShieldHttpApi
+            Path: /investigations
+            Method: GET
+        InvestigationsPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FraudShieldHttpApi
+            Path: /investigations
+            Method: POST
+        InvestigationsPatch:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FraudShieldHttpApi
+            Path: /investigations/{id}
+            Method: PATCH
+
+  ManageSettingsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/
+      Handler: functions/manageSettings/index.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ConfigTable
+      Events:
+        SettingsGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FraudShieldHttpApi
+            Path: /settings/rules
+            Method: GET
+        SettingsPut:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FraudShieldHttpApi
+            Path: /settings/rules
+            Method: PUT
+
+  GenerateExplanationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/
+      Handler: functions/generateExplanation/index.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref TransactionsTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: !Sub arn:aws:bedrock:${AWS::Region}::foundation-model/*
+      Events:
+        ExplainPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FraudShieldHttpApi
+            Path: /transactions/{id}/explain
+            Method: POST
+
+Outputs:
+  ApiEndpoint:
+    Value: !Sub https://${FraudShieldHttpApi}.execute-api.${AWS::Region}.amazonaws.com
+  CloudFrontUrl:
+    Value: !Sub https://${FrontendDistribution.DomainName}
+  FrontendBucketName:
+    Value: !Ref FrontendBucket
+  UserPoolId:
+    Value: !Ref FraudShieldUserPool
+  UserPoolClientId:
+    Value: !Ref FraudShieldUserPoolClient
+  HighRiskAlertsTopicArn:
+    Value: !Ref HighRiskAlertsTopic
